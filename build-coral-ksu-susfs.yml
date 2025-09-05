@@ -1,0 +1,155 @@
+name: Build KernelSU-Next + SUSFS for Pixel 4 XL (coral)
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_branch:
+        description: "Kernel branch"
+        default: "android-msm-coral-4.14-android13"
+      ksu_ref:
+        description: "KernelSU-Next ref (branch/tag)"
+        default: "next"
+      susfs_repo:
+        description: "SUSFS repo (fallback to GitHub mirror если GitLab недоступен)"
+        default: "https://gitlab.com/simonpunk/susfs4ksu.git"
+      defconfig:
+        description: "Device defconfig"
+        default: "floral_defconfig"
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout stub repo
+        uses: actions/checkout@v4
+
+      - name: Install deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison build-essential ccache curl flex git \
+              libelf-dev libssl-dev python3 zstd libncurses-dev lz4 zip rsync \
+              pkg-config
+
+      - name: Prepare directories
+        run: |
+          mkdir -p $GITHUB_WORKSPACE/src
+          cd $GITHUB_WORKSPACE/src
+          echo "WORKSPACE=$GITHUB_WORKSPACE" >> $GITHUB_ENV
+          echo "SRC=$GITHUB_WORKSPACE/src" >> $GITHUB_ENV
+
+      - name: Clone Pixel 4 XL kernel
+        run: |
+          cd "$SRC"
+          git clone --depth=1 -b "${{ inputs.kernel_branch }}" \
+            https://android.googlesource.com/kernel/msm msm
+
+      - name: Clone Proton Clang (toolchain)
+        run: |
+          cd "$SRC"
+          git clone --depth=1 https://github.com/kdrag0n/proton-clang clang
+          echo "CLANG=$SRC/clang" >> $GITHUB_ENV
+          echo "$SRC/clang/bin" >> $GITHUB_PATH
+
+      - name: Integrate KernelSU-Next
+        working-directory: ${{ env.SRC }}/msm
+        run: |
+          # официальный способ установки KernelSU-Next — запуск setup.sh в корне исходников
+          # указываем нужную ветку/тег через inputs.ksu_ref
+          bash -lc 'curl -LSs https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh | bash -s ${{ inputs.ksu_ref }}'
+
+      - name: Fetch SUSFS patches (4.14)
+        run: |
+          cd "$SRC"
+          # основной репозиторий
+          if ! git clone --depth=1 --branch kernel-4.14 "${{ inputs.susfs_repo }}" susfs; then
+            # запасной зеркальный репозиторий на GitHub
+            git clone --depth=1 https://github.com/nsutkk/susfs4ksu-4.14 susfs
+          fi
+          ls -R susfs/kernel_patches || true
+
+      - name: Apply SUSFS patches
+        working-directory: ${{ env.SRC }}/msm
+        shell: bash
+        run: |
+          set -e
+          # патч включения SUSFS со стороны KernelSU
+          if [ -f "$SRC/susfs/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch" ]; then
+            (cd KernelSU && patch -p1 < "$SRC/susfs/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch")
+          elif [ -f "$SRC/susfs/kernel_patches/KernelSU/11_enable_susfs_for_kernelsu_next.patch" ]; then
+            (cd KernelSU && patch -p1 < "$SRC/susfs/kernel_patches/KernelSU/11_enable_susfs_for_kernelsu_next.patch")
+          else
+            echo "WARN: SUSFS->KernelSU patch not found, continuing…"
+          fi
+
+          # основной SUSFS патч для ядра 4.14
+          if ls "$SRC/susfs/kernel_patches/" | grep -q "50_add_susfs_in_kernel-4.14"; then
+            patch -p1 < "$SRC/susfs/kernel_patches/50_add_susfs_in_kernel-4.14.patch"
+          elif [ -f "$SRC/susfs/kernel_patches/50_add_susfs_in_kernel.patch" ]; then
+            patch -p1 < "$SRC/susfs/kernel_patches/50_add_susfs_in_kernel.patch"
+          else
+            echo "WARN: main SUSFS kernel patch not found, trying file copies…"
+          fi
+
+          # некоторые ветки SUSFS требуют докопировать файлы в fs/ и include/linux/
+          if [ -d "$SRC/susfs/kernel_patches/fs" ]; then
+            rsync -av "$SRC/susfs/kernel_patches/fs/" fs/ || true
+          fi
+          if [ -d "$SRC/susfs/kernel_patches/include/linux" ]; then
+            rsync -av "$SRC/susfs/kernel_patches/include/linux/" include/linux/ || true
+          fi
+
+      - name: Enable required CONFIGs in defconfig
+        working-directory: ${{ env.SRC }}/msm
+        run: |
+          DEFCONFIG="arch/arm64/configs/${{ inputs.defconfig }}"
+          # гарантируем включение необходимых опций
+          {
+            echo ""
+            echo "# KernelSU + SUSFS"
+            echo "CONFIG_KSU=y"
+            echo "CONFIG_KSU_SUSFS=y"
+            # полезно иметь overlayfs
+            echo "CONFIG_OVERLAY_FS=y"
+          } >> "$DEFCONFIG"
+
+      - name: Build kernel (Image.lz4 + dtbo.img)
+        working-directory: ${{ env.SRC }}/msm
+        env:
+          ARCH: arm64
+          SUBARCH: arm64
+          CC: clang
+          LLVM: "1"
+          LLVM_IAS: "1"
+          CROSS_COMPILE: aarch64-linux-gnu-
+          CROSS_COMPILE_COMPAT: arm-linux-gnueabi-
+        run: |
+          export PATH="$CLANG/bin:$PATH"
+          mkdir -p out
+          make O=out ${{ inputs.defconfig }}
+
+          # Сборка без CFI/LTO (важно для inline/kprobe хуков KSU/SUSFS)
+          # В классическом Google build это делает build.config.floral_no-cfi,
+          # здесь повторяем ключи через Kconfig+olddefconfig.
+          scripts/config --file out/.config -d LTO -d LTO_CLANG -d CFI -d CFI_CLANG -d CFI_PERMISSIVE || true
+          make O=out olddefconfig
+
+          # Сборка
+          make -j"$(nproc)" O=out Image.lz4 dtbo.img
+
+          # Сохраним полезные артефакты
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp -v out/arch/arm64/boot/Image.lz4 "$GITHUB_WORKSPACE/dist/" || true
+          # dtbs могут быть раздельными на floral; заберём основные
+          find out/arch/arm64/boot/dts -name "*.dtb" -print -exec cp -v {} "$GITHUB_WORKSPACE/dist/" \; || true
+          cp -v out/arch/arm64/boot/dtbo.img "$GITHUB_WORKSPACE/dist/" || true
+          cp -v out/.config "$GITHUB_WORKSPACE/dist/floral.config" || true
+          (cd "$GITHUB_WORKSPACE" && tar -I zstd -cf dist-coral-ksu-susfs.tar.zst dist)
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: coral-ksu-next-susfs-dist
+          path: |
+            dist-coral-ksu-susfs.tar.zst
+            dist/**
+          if-no-files-found: warn
